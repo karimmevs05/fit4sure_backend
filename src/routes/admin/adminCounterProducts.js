@@ -10,12 +10,22 @@ const plateConfig = require('../../services/plateConfig');
 
 router.use(requireAuth, requireRole('admin'));
 
-// Hot Case switches from Breakfast to Lunch at this hour (24h, local server
-// time). One constant, easy to move if the real cutoff differs.
+// Hot Case switches from Breakfast to Lunch at this hour (24h), in the
+// store's own real timezone -- Florida (handles EST/EDT automatically).
+// The deployed server itself runs in UTC (Railway's default), so
+// Date.getHours() here would silently use the wrong clock entirely --
+// e.g. 8am real Florida time is already 12-13 UTC, well past any
+// breakfast cutoff, so the counter would default to Lunch all morning.
+// One constant, easy to move if the real cutoff differs.
 const LUNCH_STARTS_HOUR = 11;
+const STORE_TIMEZONE = 'America/New_York';
 
 function currentDaypart() {
-  return new Date().getHours() < LUNCH_STARTS_HOUR ? 'breakfast' : 'lunch';
+  // hourCycle: 'h23' (not hour12: false) -- some Intl implementations format
+  // hour12:false's midnight as "24" rather than "0", which would wrongly
+  // satisfy ">= LUNCH_STARTS_HOUR".
+  const hour = Number(new Intl.DateTimeFormat('en-US', { timeZone: STORE_TIMEZONE, hour: 'numeric', hourCycle: 'h23' }).format(new Date()));
+  return hour < LUNCH_STARTS_HOUR ? 'breakfast' : 'lunch';
 }
 
 // --- Product types (Drink, Snack, etc.) ---
