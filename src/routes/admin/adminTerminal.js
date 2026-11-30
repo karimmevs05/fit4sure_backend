@@ -11,7 +11,7 @@ const router = express.Router();
 const db = require('../../config/db');
 const { requireAuth, requireRole } = require('../../middleware/auth');
 const stripeService = require('../../services/stripeService');
-const { getWeeklyMenu, createPosOrders } = require('../../services/orderingService');
+const { getWeeklyMenu, createPosOrders, createPosTicket } = require('../../services/orderingService');
 const { cartTotalsCents } = require('../../services/posTax');
 
 router.use(requireAuth, requireRole('admin'));
@@ -114,25 +114,30 @@ router.post('/connection-token', async (req, res) => {
   }
 });
 
-// POST /api/admin/terminal/charge { items: [{ menuId?, mealName, category, quantity, price }], customerId? }
-// Creates the PaymentIntent for the cart the cashier has built, for the
-// full tax-inclusive total -- no `orders` rows exist yet at this point;
-// they're created from this same cart data (plus the same tax calculation,
-// recomputed identically) once the webhook sees the PaymentIntent succeed
-// (see payments.js and posTax.js), the same "only the webhook marks money
-// received" rule the Checkout flow uses.
+// POST /api/admin/terminal/charge { items: [{ menuId?, mealName, category, quantity, price }], customerName?, customerPhone? }
+// Opens a real ticket (name/phone resolved to a real customer, same
+// matching Checkout/public ordering already uses) before ever touching
+// Stripe, then creates the PaymentIntent for the cart's full tax-inclusive
+// total -- no `orders` rows exist yet at this point; they're created from
+// this same cart data (plus the same tax calculation, recomputed
+// identically) once the webhook sees the PaymentIntent succeed (see
+// payments.js and posTax.js), the same "only the webhook marks money
+// received" rule the Checkout flow uses. The ticket itself isn't a
+// financial record, so it's safe to create even if the charge that
+// follows never succeeds.
 router.post('/charge', async (req, res) => {
   try {
-    const { items, customerId } = req.body;
+    const { items, customerName, customerPhone } = req.body;
     const validationError = validateCartItems(items);
     if (validationError) return res.status(400).json({ error: validationError });
 
     const { subtotalCents, taxCents, totalCents } = cartTotalsCents(items);
     if (totalCents <= 0) return res.status(400).json({ error: 'cart total must be greater than zero' });
 
-    const resolvedCustomerId = await resolveCustomerId(customerId);
+    const ticket = await createPosTicket({ customerName, customerPhone });
+    const resolvedCustomerId = await resolveCustomerId(ticket.customerId);
     if (!resolvedCustomerId) {
-      return res.status(400).json({ error: 'No customerId given and no "Walk-in / Counter Sale" customer exists to default to' });
+      return res.status(400).json({ error: 'No customer name given and no "Walk-in / Counter Sale" customer exists to default to' });
     }
 
     const cartMetadata = JSON.stringify(items.map((i) => ({
@@ -144,35 +149,38 @@ router.post('/charge', async (req, res) => {
 
     const paymentIntent = await stripeService.createTerminalPaymentIntent({
       amountCents: totalCents,
-      description: `Fit4Sure counter sale (${items.length} item${items.length === 1 ? '' : 's'})`,
+      description: `Fit4Sure counter sale #${ticket.ticketNumber} (${items.length} item${items.length === 1 ? '' : 's'})`,
       cartMetadata,
       customerId: resolvedCustomerId,
+      ticketId: ticket.id,
     });
 
-    res.json({ data: { clientSecret: paymentIntent.client_secret, paymentIntentId: paymentIntent.id, subtotalCents, taxCents, amountCents: totalCents } });
+    res.json({ data: { clientSecret: paymentIntent.client_secret, paymentIntentId: paymentIntent.id, subtotalCents, taxCents, amountCents: totalCents, ticketNumber: ticket.ticketNumber } });
   } catch (error) {
     console.error('Error creating POS charge:', error);
     res.status(500).json({ error: error.message || 'Failed to create charge' });
   }
 });
 
-// POST /api/admin/terminal/cash-sale { items, customerId? }
+// POST /api/admin/terminal/cash-sale { items, customerName?, customerPhone? }
 // Cash never goes through Stripe -- the cashier confirms cash was actually
-// handed over, so this records the sale immediately and synchronously
-// (same createPosOrders the card webhook uses, just with no PaymentIntent
-// behind it), rather than waiting on a webhook that will never arrive.
+// handed over, so this opens the ticket and records the sale immediately
+// and synchronously (same createPosOrders the card webhook uses, just
+// with no PaymentIntent behind it), rather than waiting on a webhook that
+// will never arrive.
 router.post('/cash-sale', async (req, res) => {
   try {
-    const { items, customerId } = req.body;
+    const { items, customerName, customerPhone } = req.body;
     const validationError = validateCartItems(items);
     if (validationError) return res.status(400).json({ error: validationError });
 
     const { subtotalCents, taxCents, totalCents } = cartTotalsCents(items);
     if (totalCents <= 0) return res.status(400).json({ error: 'cart total must be greater than zero' });
 
-    const resolvedCustomerId = await resolveCustomerId(customerId);
+    const ticket = await createPosTicket({ customerName, customerPhone });
+    const resolvedCustomerId = await resolveCustomerId(ticket.customerId);
     if (!resolvedCustomerId) {
-      return res.status(400).json({ error: 'No customerId given and no "Walk-in / Counter Sale" customer exists to default to' });
+      return res.status(400).json({ error: 'No customer name given and no "Walk-in / Counter Sale" customer exists to default to' });
     }
 
     await createPosOrders({
@@ -182,9 +190,10 @@ router.post('/cash-sale', async (req, res) => {
       customerId: resolvedCustomerId,
       paymentMethod: 'cash',
       stripePaymentIntentId: null,
+      ticketId: ticket.id,
     });
 
-    res.json({ data: { subtotalCents, taxCents, totalCents } });
+    res.json({ data: { subtotalCents, taxCents, totalCents, ticketNumber: ticket.ticketNumber } });
   } catch (error) {
     console.error('Error recording POS cash sale:', error);
     res.status(500).json({ error: error.message || 'Failed to record cash sale' });

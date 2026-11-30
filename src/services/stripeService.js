@@ -93,7 +93,7 @@ async function createTerminalConnectionToken() {
 // (see adminTerminal.js) since there's no orders row yet at charge time --
 // unlike Checkout, which already has orders to update, a POS sale's orders
 // get created *from* this metadata once the webhook sees payment succeed.
-async function createTerminalPaymentIntent({ amountCents, description, cartMetadata, customerId }) {
+async function createTerminalPaymentIntent({ amountCents, description, cartMetadata, customerId, ticketId }) {
   if (!Number.isInteger(amountCents) || amountCents <= 0) throw new Error('amountCents must be a positive integer');
   const stripe = getStripeClient();
   return stripe.paymentIntents.create({
@@ -102,7 +102,7 @@ async function createTerminalPaymentIntent({ amountCents, description, cartMetad
     payment_method_types: ['card_present'],
     capture_method: 'automatic',
     description: description || 'Fit4Sure counter sale',
-    metadata: { source: 'pos', cart: cartMetadata, customer_id: String(customerId) },
+    metadata: { source: 'pos', cart: cartMetadata, customer_id: String(customerId), ticket_id: ticketId != null ? String(ticketId) : '' },
   });
 }
 

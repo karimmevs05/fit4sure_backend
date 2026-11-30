@@ -104,7 +104,7 @@ async function findOrCreateMenu(name, category, recipeId) {
 // only payment_method/stripe_payment_intent_id differ.
 //
 // items: [{ mealName, category, quantity, price (dollars), recipeId, counterProductId }]
-async function createPosOrders({ items, customerId, paymentMethod, stripePaymentIntentId }) {
+async function createPosOrders({ items, customerId, paymentMethod, stripePaymentIntentId, ticketId }) {
   for (const item of items) {
     try {
       const menuId = await findOrCreateMenu(item.mealName, item.category, item.recipeId || undefined);
@@ -112,14 +112,38 @@ async function createPosOrders({ items, customerId, paymentMethod, stripePayment
       const subtotalCents = lineSubtotalCents(item.price, item.quantity);
       const taxCents = lineTaxCents(item.price, item.quantity);
       await db.query(
-        `INSERT INTO orders (customer_id, menu_id, counter_product_id, quantity, total_price, tax_cents, source, payment_status, paid_at, payment_method, stripe_payment_intent_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 'pos', 'paid', NOW(), $7, $8, NOW(), NOW())`,
-        [customerId, menuId, item.counterProductId || null, item.quantity, subtotalCents / 100, taxCents, paymentMethod, stripePaymentIntentId || null]
+        `INSERT INTO orders (customer_id, menu_id, counter_product_id, quantity, total_price, tax_cents, source, payment_status, paid_at, payment_method, stripe_payment_intent_id, ticket_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pos', 'paid', NOW(), $7, $8, $9, NOW(), NOW())`,
+        [customerId, menuId, item.counterProductId || null, item.quantity, subtotalCents / 100, taxCents, paymentMethod, stripePaymentIntentId || null, ticketId || null]
       );
     } catch (err) {
       console.error('Failed to create order line from POS sale:', item, err);
     }
   }
+}
+
+// A new ticket for a counter sale -- resolves/creates a real customer from
+// name+phone (same matching findOrCreateCustomerByContact already uses
+// for Checkout/public ordering, phone first then name) and reserves the
+// next ticket number for today, so a POS sale is traceable to a real
+// person instead of always falling back to the generic "Walk-in /
+// Counter Sale" account. customerName is optional -- a blank ticket (no
+// name given) still gets a real ticket number, just no linked customer.
+// Created up front, before payment succeeds, since the number itself
+// isn't a financial record -- only the orders it ends up linked to are.
+async function createPosTicket({ customerName, customerPhone }) {
+  const customerId = customerName?.trim()
+    ? await findOrCreateCustomerByContact({ name: customerName, phone: customerPhone })
+    : null;
+  const todayResult = await db.query(
+    `SELECT COALESCE(MAX(ticket_number), 0) + 1 AS next FROM pos_tickets WHERE created_at::date = CURRENT_DATE`
+  );
+  const ticketNumber = todayResult.rows[0].next;
+  const result = await db.query(
+    `INSERT INTO pos_tickets (ticket_number, customer_name, customer_phone, customer_id) VALUES ($1, $2, $3, $4) RETURNING id, ticket_number`,
+    [ticketNumber, customerName?.trim() || null, customerPhone?.trim() || null, customerId]
+  );
+  return { id: result.rows[0].id, ticketNumber: result.rows[0].ticket_number, customerId };
 }
 
 function normalizePhone(phone) {
@@ -397,6 +421,7 @@ module.exports = {
   guessByTheLbType,
   findOrCreateMenu,
   createPosOrders,
+  createPosTicket,
   matchCustomerByContact,
   findOrCreateCustomerByContact,
   getWeeklyMenu,

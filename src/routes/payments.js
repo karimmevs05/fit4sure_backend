@@ -39,6 +39,8 @@ async function handlePosPaymentSucceeded(paymentIntent) {
     return
   }
 
+  const ticketId = parseInt(paymentIntent.metadata.ticket_id, 10)
+
   await createPosOrders({
     items: items.map((item) => ({
       mealName: item.n, category: item.c, quantity: item.q, price: item.p, recipeId: item.r, counterProductId: item.i,
@@ -46,6 +48,7 @@ async function handlePosPaymentSucceeded(paymentIntent) {
     customerId,
     paymentMethod: 'card',
     stripePaymentIntentId: paymentIntent.id,
+    ticketId: Number.isInteger(ticketId) ? ticketId : null,
   })
 }
 
