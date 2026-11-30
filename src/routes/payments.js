@@ -43,7 +43,7 @@ async function handlePosPaymentSucceeded(paymentIntent) {
 
   await createPosOrders({
     items: items.map((item) => ({
-      mealName: item.n, category: item.c, quantity: item.q, price: item.p, recipeId: item.r, counterProductId: item.i,
+      mealName: item.n, category: item.c, quantity: item.q, price: item.p, recipeId: item.r, counterProductId: item.i, addonId: item.a,
     })),
     customerId,
     paymentMethod: 'card',

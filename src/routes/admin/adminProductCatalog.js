@@ -126,6 +126,23 @@ function addStats(a, b) {
   return { orderCount: a.orderCount + b.orderCount, unitsSold: a.unitsSold + b.unitsSold, revenueCents: a.revenueCents + b.revenueCents };
 }
 
+// Real POS sales, keyed by the exact product_addons row sold (see
+// migrations/add_product_addon_id_to_orders.sql) -- without this, an
+// add-on's real revenue/tax would be recorded in orders but invisible
+// everywhere else, since add-ons aren't counter_products rows.
+async function getStatsByAddonId() {
+  const result = await db.query(
+    `SELECT product_addon_id, COUNT(*)::int AS order_count, COALESCE(SUM(quantity), 0)::int AS units_sold,
+            COALESCE(SUM(total_price), 0) AS revenue
+     FROM orders WHERE product_addon_id IS NOT NULL AND payment_status = 'paid'
+     GROUP BY product_addon_id`
+  );
+  return new Map(result.rows.map((row) => [
+    row.product_addon_id,
+    { orderCount: row.order_count, unitsSold: row.units_sold, revenueCents: Math.round(parseFloat(row.revenue || 0) * 100) },
+  ]));
+}
+
 // GET /api/admin/product-catalog
 router.get('/', async (req, res) => {
   try {
@@ -244,7 +261,29 @@ router.get('/', async (req, res) => {
       };
     });
 
-    res.json({ data: { dishProducts, grabGoProducts } });
+    // "Make it yours" add-ons -- included alongside a Hot Case item at the
+    // POS, but a real sellable line in their own right with real tax and
+    // real revenue, so they get their own real stats here too instead of
+    // disappearing into the base item's numbers.
+    const statsByAddonId = await getStatsByAddonId();
+    const addonsResult = await db.query('SELECT id, name, price_cents FROM product_addons WHERE active = true ORDER BY sort_order');
+    const addonProducts = addonsResult.rows.map((row) => {
+      const stats = statsByAddonId.get(row.id) || { orderCount: 0, unitsSold: 0, revenueCents: 0 };
+      return {
+        type: 'addon',
+        addonId: row.id,
+        name: row.name,
+        priceCents: row.price_cents,
+        ingredientCostCents: null,
+        packagingCostCents: null,
+        ...margin(row.price_cents, null, null),
+        orderCount: stats.orderCount,
+        unitsSold: stats.unitsSold,
+        revenueCents: stats.revenueCents,
+      };
+    });
+
+    res.json({ data: { dishProducts, grabGoProducts, addonProducts } });
   } catch (error) {
     console.error('Error fetching product catalog:', error);
     res.status(500).json({ error: 'Failed to fetch product catalog' });

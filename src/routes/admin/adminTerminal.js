@@ -141,7 +141,7 @@ router.post('/charge', async (req, res) => {
     }
 
     const cartMetadata = JSON.stringify(items.map((i) => ({
-      n: i.mealName, c: i.category, q: i.quantity, p: i.price, r: i.recipeId || null, i: i.counterProductId || null,
+      n: i.mealName, c: i.category, q: i.quantity, p: i.price, r: i.recipeId || null, i: i.counterProductId || null, a: i.addonId || null,
     })));
     if (cartMetadata.length > 490) {
       return res.status(400).json({ error: 'Cart is too large for one sale (Stripe metadata limit) -- split into two sales' });
@@ -185,7 +185,7 @@ router.post('/cash-sale', async (req, res) => {
 
     await createPosOrders({
       items: items.map((i) => ({
-        mealName: i.mealName, category: i.category, quantity: i.quantity, price: i.price, recipeId: i.recipeId || null, counterProductId: i.counterProductId || null,
+        mealName: i.mealName, category: i.category, quantity: i.quantity, price: i.price, recipeId: i.recipeId || null, counterProductId: i.counterProductId || null, addonId: i.addonId || null,
       })),
       customerId: resolvedCustomerId,
       paymentMethod: 'cash',

@@ -103,7 +103,7 @@ async function findOrCreateMenu(name, category, recipeId) {
 // synchronous cash-sale route -- a sale is recorded identically either way,
 // only payment_method/stripe_payment_intent_id differ.
 //
-// items: [{ mealName, category, quantity, price (dollars), recipeId, counterProductId }]
+// items: [{ mealName, category, quantity, price (dollars), recipeId, counterProductId, addonId }]
 async function createPosOrders({ items, customerId, paymentMethod, stripePaymentIntentId, ticketId }) {
   for (const item of items) {
     try {
@@ -112,9 +112,9 @@ async function createPosOrders({ items, customerId, paymentMethod, stripePayment
       const subtotalCents = lineSubtotalCents(item.price, item.quantity);
       const taxCents = lineTaxCents(item.price, item.quantity);
       await db.query(
-        `INSERT INTO orders (customer_id, menu_id, counter_product_id, quantity, total_price, tax_cents, source, payment_status, paid_at, payment_method, stripe_payment_intent_id, ticket_id, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 'pos', 'paid', NOW(), $7, $8, $9, NOW(), NOW())`,
-        [customerId, menuId, item.counterProductId || null, item.quantity, subtotalCents / 100, taxCents, paymentMethod, stripePaymentIntentId || null, ticketId || null]
+        `INSERT INTO orders (customer_id, menu_id, counter_product_id, product_addon_id, quantity, total_price, tax_cents, source, payment_status, paid_at, payment_method, stripe_payment_intent_id, ticket_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'pos', 'paid', NOW(), $8, $9, $10, NOW(), NOW())`,
+        [customerId, menuId, item.counterProductId || null, item.addonId || null, item.quantity, subtotalCents / 100, taxCents, paymentMethod, stripePaymentIntentId || null, ticketId || null]
       );
     } catch (err) {
       console.error('Failed to create order line from POS sale:', item, err);
