@@ -18,6 +18,7 @@ const {
 } = require('../services/orderingService');
 const { createOrderCheckoutSession } = require('../services/stripeService');
 const { getRecipeFormatLabels } = require('../services/plateConfig');
+const labelService = require('../services/labelService');
 
 // GET /api/public/menu - same shape as the admin picker's weekly-menu, no auth.
 router.get('/menu', async (req, res) => {
@@ -132,6 +133,9 @@ router.post('/orders', async (req, res) => {
           [customerId, menuId, quantity, day, totalPrice, item.notes || null]
         );
         saved.push(result.rows[0]);
+        labelService.generateLabelsForOrder(result.rows[0].id, { recipeId }).catch((err) => {
+          console.error(`Error generating labels for order ${result.rows[0].id}:`, err);
+        });
       } catch (itemError) {
         console.error('Error saving public order item:', itemError);
         errors.push({ item, reason: 'failed to save' });

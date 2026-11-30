@@ -8,6 +8,7 @@
 const db = require('../config/db');
 const plateConfig = require('./plateConfig');
 const { resolveExtraIngredients } = require('./plateExtraIngredients');
+const { lineSubtotalCents, lineTaxCents } = require('./posTax');
 
 // Real prices and portion sizes live in the plate_formats / by_the_pound_prices
 // / addon_rules tables now (see migrations/create_plate_config.sql and
@@ -91,6 +92,34 @@ async function findOrCreateMenu(name, category, recipeId) {
     [cleanName, cleanCategory || null, price]
   );
   return created.rows[0].id;
+}
+
+// Creates the real `orders` rows for a finished POS sale -- one per cart
+// line, each carrying its own fair-share sales tax (see posTax.js) and the
+// exact counter_products row sold (see
+// migrations/add_counter_product_id_to_orders.sql), so Products/Counter
+// Products can report real revenue without any name/recipe matching.
+// Shared by both payment paths: the Stripe webhook (card) and the
+// synchronous cash-sale route -- a sale is recorded identically either way,
+// only payment_method/stripe_payment_intent_id differ.
+//
+// items: [{ mealName, category, quantity, price (dollars), recipeId, counterProductId }]
+async function createPosOrders({ items, customerId, paymentMethod, stripePaymentIntentId }) {
+  for (const item of items) {
+    try {
+      const menuId = await findOrCreateMenu(item.mealName, item.category, item.recipeId || undefined);
+      if (!menuId) continue;
+      const subtotalCents = lineSubtotalCents(item.price, item.quantity);
+      const taxCents = lineTaxCents(item.price, item.quantity);
+      await db.query(
+        `INSERT INTO orders (customer_id, menu_id, counter_product_id, quantity, total_price, tax_cents, source, payment_status, paid_at, payment_method, stripe_payment_intent_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, 'pos', 'paid', NOW(), $7, $8, NOW(), NOW())`,
+        [customerId, menuId, item.counterProductId || null, item.quantity, subtotalCents / 100, taxCents, paymentMethod, stripePaymentIntentId || null]
+      );
+    } catch (err) {
+      console.error('Failed to create order line from POS sale:', item, err);
+    }
+  }
 }
 
 function normalizePhone(phone) {
@@ -367,6 +396,7 @@ module.exports = {
   getAddonPricing,
   guessByTheLbType,
   findOrCreateMenu,
+  createPosOrders,
   matchCustomerByContact,
   findOrCreateCustomerByContact,
   getWeeklyMenu,

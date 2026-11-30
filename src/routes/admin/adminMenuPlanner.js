@@ -321,6 +321,7 @@ router.get('/recipe-plan', requireAuth, requireRole('admin'), async (req, res) =
 // week_start targets a specific week's draft the same way GET's query param
 // does -- omit it to keep saving to the default "next week" window.
 router.post('/recipe-plan', requireAuth, requireRole('admin'), async (req, res) => {
+  const client = await db.connect();
   try {
     const { block, selections, week_start } = req.body;
 
@@ -333,38 +334,49 @@ router.post('/recipe-plan', requireAuth, requireRole('admin'), async (req, res) 
 
     const { sunday } = week_start ? await getWeekDatesFor(week_start) : await getNextWeekDates();
 
-    await db.query(
-      `DELETE FROM weekly_recipe_plan WHERE block = $1 AND planned_week_start = $2`,
-      [block, sunday]
-    );
+    // Delete-then-reinsert, but inside one transaction -- a bad row (e.g.
+    // a value the DB rejects) must roll back to the plan that existed
+    // before this save, never leave the block wiped with nothing
+    // successfully re-inserted in its place.
+    await client.query('BEGIN');
+    try {
+      await client.query(
+        `DELETE FROM weekly_recipe_plan WHERE block = $1 AND planned_week_start = $2`,
+        [block, sunday]
+      );
 
-    for (const s of selections) {
-      if (s.recipe_id) {
-        await db.query(
-          `INSERT INTO weekly_recipe_plan (recipe_id, block, planned_week_start, expected_volume, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, NOW(), NOW())`,
-          [s.recipe_id, block, sunday, s.expected_volume || 0]
-        );
-      } else if (s.custom_name) {
-        await db.query(
-          `INSERT INTO weekly_recipe_plan
-             (recipe_id, block, planned_week_start, expected_volume, custom_name,
-              custom_calories, custom_protein_g, custom_carbs_g, custom_fat_g, custom_cost_per_pound_cents,
-              created_at, updated_at)
-           VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())`,
-          [
-            block,
-            sunday,
-            s.expected_volume || 0,
-            s.custom_name,
-            s.custom_calories || null,
-            s.custom_protein_g || null,
-            s.custom_carbs_g || null,
-            s.custom_fat_g || null,
-            s.custom_cost_per_pound_cents || null,
-          ]
-        );
+      for (const s of selections) {
+        if (s.recipe_id) {
+          await client.query(
+            `INSERT INTO weekly_recipe_plan (recipe_id, block, planned_week_start, expected_volume, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, NOW(), NOW())`,
+            [s.recipe_id, block, sunday, s.expected_volume || 0]
+          );
+        } else if (s.custom_name) {
+          await client.query(
+            `INSERT INTO weekly_recipe_plan
+               (recipe_id, block, planned_week_start, expected_volume, custom_name,
+                custom_calories, custom_protein_g, custom_carbs_g, custom_fat_g, custom_cost_per_pound_cents,
+                created_at, updated_at)
+             VALUES (NULL, $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW())`,
+            [
+              block,
+              sunday,
+              s.expected_volume || 0,
+              s.custom_name,
+              s.custom_calories || null,
+              s.custom_protein_g || null,
+              s.custom_carbs_g || null,
+              s.custom_fat_g || null,
+              s.custom_cost_per_pound_cents || null,
+            ]
+          );
+        }
       }
+      await client.query('COMMIT');
+    } catch (txError) {
+      await client.query('ROLLBACK');
+      throw txError;
     }
 
     const { recipes, ingredientsByStore } = await computeBlockPrepPlan(block, sunday);
@@ -375,6 +387,8 @@ router.post('/recipe-plan', requireAuth, requireRole('admin'), async (req, res) 
   } catch (error) {
     console.error('Error saving recipe plan:', error);
     res.status(500).json({ error: 'Failed to save recipe plan' });
+  } finally {
+    client.release();
   }
 });
 

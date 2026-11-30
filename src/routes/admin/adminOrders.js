@@ -6,6 +6,7 @@ const { google } = require('googleapis');
 const { ADD_ON_FORMATS, getAddonPricing, findOrCreateMenu, getWeeklyMenu } = require('../../services/orderingService');
 const { getRecipeIngredientNeeds } = require('../../utils/recipeCost');
 const { createOrderCheckoutSession } = require('../../services/stripeService');
+const labelService = require('../../services/labelService');
 
 // The Google Sheet behind the weekly order Form. The "Order_Details" tab is
 // already cleaned into (Timestamp, Client, Category, Meal Name, Qty, Notes)
@@ -92,11 +93,15 @@ async function importOrderRow({ timestamp, client, category, mealName, qty, dayO
   const price = menuPriceResult.rows[0]?.price;
   const totalPrice = price != null ? price * quantity : null;
 
-  await db.query(
+  const inserted = await db.query(
     `INSERT INTO orders (customer_id, menu_id, quantity, day_of_week, total_price, source, notes, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, 'form', $6, $7, NOW())`,
+     VALUES ($1, $2, $3, $4, $5, 'form', $6, $7, NOW())
+     RETURNING id`,
     [customerId, menuId, quantity, resolvedDay || null, totalPrice, notes || null, orderedAt]
   );
+  labelService.generateLabelsForOrder(inserted.rows[0].id).catch((err) => {
+    console.error(`Error generating labels for order ${inserted.rows[0].id}:`, err);
+  });
   return { status: 'imported' };
 }
 
@@ -580,6 +585,12 @@ router.post('/', requireAuth, requireRole('admin'), async (req, res) => {
        RETURNING *`,
       [resolvedCustomerId, menuId, quantity, dayOfWeek || null, totalPrice, notes || null]
     );
+
+    // Fire-and-forget: label rendering must never slow down order creation
+    // (see src/services/labelService.js / the label system spec, section 5.1).
+    labelService.generateLabelsForOrder(result.rows[0].id, { recipeId }).catch((err) => {
+      console.error(`Error generating labels for order ${result.rows[0].id}:`, err);
+    });
 
     res.status(201).json({ data: result.rows[0] });
   } catch (error) {

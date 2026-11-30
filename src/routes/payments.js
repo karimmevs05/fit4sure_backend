@@ -9,8 +9,45 @@
 const express = require('express')
 const pool = require('../config/db')
 const { getStripeClient } = require('../services/stripeService')
+const { createPosOrders } = require('../services/orderingService')
 
 const router = express.Router()
+
+// Stripe Terminal (POS counter sales) create the PaymentIntent directly --
+// there's no `orders` row yet at charge time (see adminTerminal.js), so a
+// succeeded payment here means *create* the rows, not just update them.
+// Guarded by metadata.source so a Checkout-flow PaymentIntent succeeding
+// (which checkout.session.completed above already handles) is never
+// double-processed here.
+async function handlePosPaymentSucceeded(paymentIntent) {
+  const existing = await pool.query(
+    `SELECT id FROM orders WHERE stripe_payment_intent_id = $1 LIMIT 1`,
+    [paymentIntent.id]
+  )
+  if (existing.rows.length > 0) return // already recorded -- Stripe retried this event
+
+  let items
+  try {
+    items = JSON.parse(paymentIntent.metadata.cart || '[]')
+  } catch (err) {
+    console.error('POS PaymentIntent succeeded with unparseable cart metadata:', paymentIntent.id, err.message)
+    return
+  }
+  const customerId = parseInt(paymentIntent.metadata.customer_id, 10)
+  if (!Number.isInteger(customerId) || items.length === 0) {
+    console.error('POS PaymentIntent succeeded with no valid customer_id/cart:', paymentIntent.id)
+    return
+  }
+
+  await createPosOrders({
+    items: items.map((item) => ({
+      mealName: item.n, category: item.c, quantity: item.q, price: item.p, recipeId: item.r, counterProductId: item.i,
+    })),
+    customerId,
+    paymentMethod: 'card',
+    stripePaymentIntentId: paymentIntent.id,
+  })
+}
 
 // POST /api/payments/webhook
 // Mounted with express.raw() in app.js (before the global express.json()
@@ -57,6 +94,12 @@ router.post('/webhook', async (req, res) => {
       }
     } else {
       console.error('Stripe checkout.session.completed with no valid order_ids in metadata:', session.id)
+    }
+  } else if (event.type === 'payment_intent.succeeded' && event.data.object.metadata?.source === 'pos') {
+    try {
+      await handlePosPaymentSucceeded(event.data.object)
+    } catch (err) {
+      console.error('Failed to process POS payment_intent.succeeded:', err)
     }
   }
 

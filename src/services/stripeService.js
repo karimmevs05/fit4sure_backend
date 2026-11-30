@@ -45,4 +45,74 @@ async function createOrderCheckoutSession({ orderIds, amountCents, customerEmail
   return session;
 }
 
-module.exports = { getStripeClient, createOrderCheckoutSession };
+// --- Stripe Terminal (in-person counter payments, Stripe Reader S700) ---
+// Mirrors the Checkout discipline above: these functions only ever create
+// Stripe objects, never touch payment_status -- the webhook
+// (payment_intent.succeeded in payments.js) is the one place a POS sale
+// gets recorded as paid.
+
+// A Terminal reader must belong to a Location (a real business address).
+// One-time setup call -- see POST /api/admin/terminal/locations.
+async function createTerminalLocation({ displayName, address }) {
+  const stripe = getStripeClient();
+  return stripe.terminal.locations.create({ display_name: displayName, address });
+}
+
+async function listTerminalLocations() {
+  const stripe = getStripeClient();
+  const result = await stripe.terminal.locations.list({ limit: 20 });
+  return result.data;
+}
+
+// Registers a physical reader using the registration code shown on its own
+// screen (not the Dashboard) -- a one-time action per reader.
+async function registerTerminalReader({ registrationCode, label, locationId }) {
+  const stripe = getStripeClient();
+  return stripe.terminal.readers.create({
+    registration_code: registrationCode,
+    label,
+    location: locationId,
+  });
+}
+
+async function listTerminalReaders() {
+  const stripe = getStripeClient();
+  const result = await stripe.terminal.readers.list({ limit: 20 });
+  return result.data;
+}
+
+// The POS page's Terminal JS SDK needs a fresh connection token to pair
+// with a reader -- short-lived, minted per browser session, never
+// reused/cached server-side.
+async function createTerminalConnectionToken() {
+  const stripe = getStripeClient();
+  return stripe.terminal.connectionTokens.create();
+}
+
+// cartMetadata carries the sale's line items as a compact JSON string
+// (see adminTerminal.js) since there's no orders row yet at charge time --
+// unlike Checkout, which already has orders to update, a POS sale's orders
+// get created *from* this metadata once the webhook sees payment succeed.
+async function createTerminalPaymentIntent({ amountCents, description, cartMetadata, customerId }) {
+  if (!Number.isInteger(amountCents) || amountCents <= 0) throw new Error('amountCents must be a positive integer');
+  const stripe = getStripeClient();
+  return stripe.paymentIntents.create({
+    amount: amountCents,
+    currency: 'usd',
+    payment_method_types: ['card_present'],
+    capture_method: 'automatic',
+    description: description || 'Fit4Sure counter sale',
+    metadata: { source: 'pos', cart: cartMetadata, customer_id: String(customerId) },
+  });
+}
+
+module.exports = {
+  getStripeClient,
+  createOrderCheckoutSession,
+  createTerminalLocation,
+  listTerminalLocations,
+  registerTerminalReader,
+  listTerminalReaders,
+  createTerminalConnectionToken,
+  createTerminalPaymentIntent,
+};

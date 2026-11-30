@@ -5,7 +5,8 @@
   "main": "index.js",
   "scripts": {
     "start": "node src/index.js",
-    "dev": "nodemon src/index.js"
+    "dev": "nodemon src/index.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [],
   "author": "",
@@ -14,6 +15,7 @@
     "@anthropic-ai/sdk": "^0.112.3",
     "@google-cloud/vision": "^5.3.7",
     "@google/generative-ai": "^0.24.1",
+    "@pdf-lib/fontkit": "^1.1.1",
     "@resvg/resvg-js": "^2.6.2",
     "apple-signin-auth": "^2.0.0",
     "axios": "^1.18.1",
@@ -27,7 +29,9 @@
     "jsonwebtoken": "^9.0.3",
     "node-cron": "^4.6.0",
     "node-fetch": "^2.7.0",
+    "pdf-lib": "^1.17.1",
     "pg": "^8.22.0",
+    "qrcode": "^1.5.4",
     "satori": "^0.33.4",
     "sharp": "^0.35.4",
     "stripe": "^22.3.0"

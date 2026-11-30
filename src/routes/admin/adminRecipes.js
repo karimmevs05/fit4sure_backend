@@ -113,6 +113,23 @@ function costPerPoundCents(totalCostCents, totalWeightG) {
   return totalWeightG > 0 ? Math.round((totalCostCents * GRAMS_PER_POUND) / totalWeightG) : 0
 }
 
+// GET /api/admin/recipes/lightweight - just id/name/category, no per-recipe
+// cost/macro computation. For dropdowns and search pickers (Counter
+// Products' recipe linker, etc.) that only need a name to pick from --
+// the full GET / below recomputes real cost/macros for every recipe on
+// every call, which is correct for the Recipes page itself but far too
+// slow to run just to populate a <select>. Registered before GET /:recipe_id
+// so "/lightweight" isn't swallowed by that param route.
+router.get('/lightweight', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const result = await pool.query('SELECT recipe_id, name, category FROM recipes ORDER BY name')
+    res.json({ data: result.rows })
+  } catch (err) {
+    console.error('Error listing lightweight recipes:', err)
+    res.status(500).json({ error: err.message })
+  }
+})
+
 // GET /api/admin/recipes - List all recipes with calculated costs and macros from ingredients
 router.get('/', requireAuth, requireRole('admin'), async (req, res) => {
   try {
@@ -381,3 +398,5 @@ router.delete('/:recipe_id', requireAuth, requireRole('admin'), async (req, res)
 
 module.exports = router
 module.exports.calculateRecipeMacros = calculateRecipeMacros
+module.exports.calculateIngredientCost = calculateIngredientCost
+module.exports.costPerPoundCents = costPerPoundCents
