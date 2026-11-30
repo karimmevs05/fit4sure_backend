@@ -68,6 +68,63 @@ router.put('/product-types/:id', async (req, res) => {
   }
 });
 
+// --- Add-ons (chocolate chips, extra egg, extra protein, etc.) ---
+// A flat, shared list offered alongside any flat-priced Hot Case item (the
+// made-to-order breakfast plates) -- see
+// migrations/create_product_addons.sql. Not tied to one specific product
+// the way counter_product_variants is.
+
+// GET /api/admin/counter-products/addons
+router.get('/addons', async (req, res) => {
+  try {
+    const result = await db.query('SELECT * FROM product_addons ORDER BY sort_order');
+    res.json({ data: result.rows });
+  } catch (error) {
+    console.error('Error listing product addons:', error);
+    res.status(500).json({ error: 'Failed to list product addons' });
+  }
+});
+
+// POST /api/admin/counter-products/addons { name, priceCents }
+router.post('/addons', async (req, res) => {
+  try {
+    const { name, priceCents } = req.body;
+    if (!name?.trim()) return res.status(400).json({ error: 'name is required' });
+    if (priceCents == null || priceCents < 0) return res.status(400).json({ error: 'priceCents must be a non-negative number' });
+    const sortResult = await db.query('SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM product_addons');
+    const result = await db.query(
+      `INSERT INTO product_addons (name, price_cents, sort_order) VALUES ($1, $2, $3) RETURNING *`,
+      [name.trim(), priceCents, sortResult.rows[0].next]
+    );
+    res.status(201).json({ data: result.rows[0] });
+  } catch (error) {
+    console.error('Error creating product addon:', error);
+    res.status(400).json({ error: error.message || 'Failed to create product addon' });
+  }
+});
+
+// PUT /api/admin/counter-products/addons/:id { name?, priceCents?, active? }
+router.put('/addons/:id', async (req, res) => {
+  try {
+    const { name, priceCents, active } = req.body;
+    const fields = [];
+    const values = [];
+    let n = 1;
+    const set = (col, val) => { fields.push(`${col} = $${n++}`); values.push(val); };
+    if (name !== undefined) set('name', name);
+    if (priceCents !== undefined) set('price_cents', priceCents);
+    if (active !== undefined) set('active', active);
+    if (fields.length === 0) return res.status(400).json({ error: 'No fields to update' });
+    values.push(req.params.id);
+    const result = await db.query(`UPDATE product_addons SET ${fields.join(', ')} WHERE id = $${n} RETURNING *`, values);
+    if (result.rows.length === 0) return res.status(404).json({ error: 'Product addon not found' });
+    res.json({ data: result.rows[0] });
+  } catch (error) {
+    console.error('Error updating product addon:', error);
+    res.status(400).json({ error: error.message || 'Failed to update product addon' });
+  }
+});
+
 // Shared by GET / and GET /catalog/live -- one query for every variant
 // row, grouped by its parent, instead of N+1 per-product lookups.
 async function getVariantsByProductId() {
@@ -263,7 +320,12 @@ router.get('/catalog/live', async (req, res) => {
         : null,
     }));
 
-    res.json({ data: { items, currentDaypart: currentDaypart() } });
+    // Add-ons are a flat, shared list (not per-product) offered alongside
+    // any flat-priced Hot Case item -- see migrations/create_product_addons.sql.
+    const addonsResult = await db.query('SELECT id, name, price_cents FROM product_addons WHERE active = true ORDER BY sort_order');
+    const addons = addonsResult.rows.map((row) => ({ id: row.id, name: row.name, price: row.price_cents / 100 }));
+
+    res.json({ data: { items, addons, currentDaypart: currentDaypart() } });
   } catch (error) {
     console.error('Error fetching counter catalog:', error);
     res.status(500).json({ error: 'Failed to fetch counter catalog' });
