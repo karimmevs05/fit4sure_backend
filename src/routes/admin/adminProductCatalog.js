@@ -110,6 +110,18 @@ async function getStatsByCounterProductId() {
   ]));
 }
 
+// Variant rows (Small/Large-style custom pricing) for every Grab & Go item
+// that has any -- see migrations/create_counter_product_variants.sql.
+async function getVariantsByCounterProductId() {
+  const result = await db.query('SELECT * FROM counter_product_variants ORDER BY counter_product_id, sort_order');
+  const byProductId = new Map();
+  for (const row of result.rows) {
+    if (!byProductId.has(row.counter_product_id)) byProductId.set(row.counter_product_id, []);
+    byProductId.get(row.counter_product_id).push(row);
+  }
+  return byProductId;
+}
+
 function addStats(a, b) {
   return { orderCount: a.orderCount + b.orderCount, unitsSold: a.unitsSold + b.unitsSold, revenueCents: a.revenueCents + b.revenueCents };
 }
@@ -194,29 +206,38 @@ router.get('/', async (req, res) => {
       };
     }).sort((a, b) => a.name.localeCompare(b.name));
 
-    // Grab & Go flat items -- their own standalone products. Real order
-    // stats come straight from orders.counter_product_id, the exact row
-    // the POS cart sold -- no name/recipe matching needed. Ingredient cost
-    // is left null (honest "not tracked") unless a future pass links these
-    // to a product too.
+    // Grab & Go flat + variant-priced items -- their own standalone
+    // products. Real order stats come straight from
+    // orders.counter_product_id, the exact row the POS cart sold -- no
+    // name/recipe matching needed. Ingredient cost is left null (honest
+    // "not tracked") unless a future pass links these to a product too.
     const counterResult = await db.query(
-      `SELECT cp.id, cp.name, cp.section, pt.name AS product_type_name, cp.flat_price_cents, cp.packaging_cost_cents
+      `SELECT cp.id, cp.name, cp.section, pt.name AS product_type_name, cp.pricing_mode, cp.flat_price_cents, cp.packaging_cost_cents
        FROM counter_products cp
        LEFT JOIN product_types pt ON pt.id = cp.product_type_id
-       WHERE cp.pricing_mode = 'flat' ORDER BY cp.section, pt.name, cp.name`
+       WHERE cp.pricing_mode IN ('flat', 'variant') ORDER BY cp.section, pt.name, cp.name`
     );
+    const variantsByCounterProductId = await getVariantsByCounterProductId();
     const grabGoProducts = counterResult.rows.map((row) => {
       const stats = statsByCounterProductId.get(row.id) || { orderCount: 0, unitsSold: 0, revenueCents: 0 };
+      const variants = variantsByCounterProductId.get(row.id) || [];
+      // A variant-priced item has no single price -- the lowest variant
+      // price stands in for display/margin purposes, same "from $X"
+      // convention the POS/Hot Case already use for multi-price items.
+      const priceCents = row.pricing_mode === 'variant'
+        ? Math.min(...variants.map((v) => v.price_cents))
+        : row.flat_price_cents;
       return {
         type: 'grab_go',
         counterProductId: row.id,
         name: row.name,
         category: row.product_type_name,
+        variants: row.pricing_mode === 'variant' ? variants.map((v) => ({ label: v.label, priceCents: v.price_cents })) : undefined,
         section: row.section,
-        priceCents: row.flat_price_cents,
+        priceCents,
         ingredientCostCents: null,
         packagingCostCents: row.packaging_cost_cents,
-        ...margin(row.flat_price_cents, null, row.packaging_cost_cents),
+        ...margin(priceCents, null, row.packaging_cost_cents),
         orderCount: stats.orderCount,
         unitsSold: stats.unitsSold,
         revenueCents: stats.revenueCents,

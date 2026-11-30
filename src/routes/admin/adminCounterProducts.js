@@ -68,6 +68,36 @@ router.put('/product-types/:id', async (req, res) => {
   }
 });
 
+// Shared by GET / and GET /catalog/live -- one query for every variant
+// row, grouped by its parent, instead of N+1 per-product lookups.
+async function getVariantsByProductId() {
+  const result = await db.query(`SELECT * FROM counter_product_variants ORDER BY counter_product_id, sort_order`);
+  const byProductId = new Map();
+  for (const row of result.rows) {
+    if (!byProductId.has(row.counter_product_id)) byProductId.set(row.counter_product_id, []);
+    byProductId.get(row.counter_product_id).push(row);
+  }
+  return byProductId;
+}
+
+function validateVariants(variants) {
+  if (!Array.isArray(variants) || variants.length === 0) return 'variants is required and must be a non-empty array when pricingMode is "variant"';
+  for (const v of variants) {
+    if (!v.label?.trim() || v.priceCents == null || v.priceCents < 0) return 'each variant needs a label and a non-negative priceCents';
+  }
+  return null;
+}
+
+async function replaceVariants(client, counterProductId, variants) {
+  await client.query('DELETE FROM counter_product_variants WHERE counter_product_id = $1', [counterProductId]);
+  for (let i = 0; i < variants.length; i++) {
+    await client.query(
+      `INSERT INTO counter_product_variants (counter_product_id, label, price_cents, sort_order) VALUES ($1, $2, $3, $4)`,
+      [counterProductId, variants[i].label.trim(), variants[i].priceCents, i]
+    );
+  }
+}
+
 // GET /api/admin/counter-products - full catalog for the management page
 // (every row, active or not).
 router.get('/', async (req, res) => {
@@ -79,17 +109,26 @@ router.get('/', async (req, res) => {
        LEFT JOIN product_types pt ON pt.id = cp.product_type_id
        ORDER BY cp.section, cp.sort_order, cp.name`
     );
-    res.json({ data: result.rows });
+    const variantsByProductId = await getVariantsByProductId();
+    const rows = result.rows.map((row) => ({
+      ...row,
+      variants: (variantsByProductId.get(row.id) || []).map((v) => ({ id: v.id, label: v.label, priceCents: v.price_cents })),
+    }));
+    res.json({ data: rows });
   } catch (error) {
     console.error('Error listing counter products:', error);
     res.status(500).json({ error: 'Failed to list counter products' });
   }
 });
 
-// POST /api/admin/counter-products
+// POST /api/admin/counter-products { ..., variants?: [{label, priceCents}] }
+// Variant pricing (e.g. "Small"/"Large", each its own price) is a third
+// pricingMode alongside the existing flat/format -- see
+// migrations/create_counter_product_variants.sql.
 router.post('/', async (req, res) => {
+  const client = await db.connect();
   try {
-    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, productTypeId, portionSizeLabel } = req.body;
+    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, productTypeId, portionSizeLabel, variants } = req.body;
     if (!name || !section || !pricingMode) {
       return res.status(400).json({ error: 'name, section, and pricingMode are required' });
     }
@@ -99,28 +138,47 @@ router.post('/', async (req, res) => {
     if (pricingMode === 'flat' && flatPriceCents == null) {
       return res.status(400).json({ error: 'flatPriceCents is required when pricingMode is "flat"' });
     }
+    if (pricingMode === 'variant') {
+      const variantError = validateVariants(variants);
+      if (variantError) return res.status(400).json({ error: variantError });
+    }
     if (section !== 'hot_case' && !productTypeId) {
       return res.status(400).json({ error: 'productTypeId is required for Grab & Go items' });
     }
 
-    const result = await db.query(
+    await client.query('BEGIN');
+    const result = await client.query(
       `INSERT INTO counter_products (name, section, recipe_id, pricing_mode, flat_price_cents, daypart, sort_order, product_type_id, portion_size_label)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
-      [name, section, recipeId || null, pricingMode, flatPriceCents ?? null, daypart || 'all', sortOrder || 0,
+      [name, section, recipeId || null, pricingMode, pricingMode === 'flat' ? flatPriceCents : null, daypart || 'all', sortOrder || 0,
        section === 'hot_case' ? null : productTypeId, portionSizeLabel || null]
     );
-    res.status(201).json({ data: result.rows[0] });
+    const counterProduct = result.rows[0];
+    if (pricingMode === 'variant') await replaceVariants(client, counterProduct.id, variants);
+    await client.query('COMMIT');
+    res.status(201).json({ data: counterProduct });
   } catch (error) {
+    await client.query('ROLLBACK');
     console.error('Error creating counter product:', error);
     res.status(400).json({ error: error.message || 'Failed to create counter product' });
+  } finally {
+    client.release();
   }
 });
 
 // PUT /api/admin/counter-products/:id - partial update (including
-// toggling `active`, the way a product gets retired without losing history).
+// toggling `active`, the way a product gets retired without losing
+// history). variants, when provided, replaces the whole variant list --
+// same "set is edited as a whole" semantics as product_recipes.
 router.put('/:id', async (req, res) => {
+  const client = await db.connect();
   try {
-    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel } = req.body;
+    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants } = req.body;
+    if (variants !== undefined) {
+      const variantError = validateVariants(variants);
+      if (variantError) return res.status(400).json({ error: variantError });
+    }
+
     const fields = [];
     const values = [];
     let n = 1;
@@ -137,19 +195,27 @@ router.put('/:id', async (req, res) => {
     if (productTypeId !== undefined) set('product_type_id', productTypeId);
     if (portionSizeLabel !== undefined) set('portion_size_label', portionSizeLabel);
 
-    if (fields.length === 0) return res.status(400).json({ error: 'No fields to update' });
-    fields.push(`updated_at = NOW()`);
-    values.push(req.params.id);
-
-    const result = await db.query(
-      `UPDATE counter_products SET ${fields.join(', ')} WHERE id = $${n} RETURNING *`,
-      values
-    );
-    if (result.rows.length === 0) return res.status(404).json({ error: 'Counter product not found' });
-    res.json({ data: result.rows[0] });
+    await client.query('BEGIN');
+    let counterProduct;
+    if (fields.length > 0) {
+      fields.push(`updated_at = NOW()`);
+      values.push(req.params.id);
+      const result = await client.query(`UPDATE counter_products SET ${fields.join(', ')} WHERE id = $${n} RETURNING *`, values);
+      if (result.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Counter product not found' });
+      }
+      counterProduct = result.rows[0];
+    }
+    if (variants !== undefined) await replaceVariants(client, req.params.id, variants);
+    await client.query('COMMIT');
+    res.json({ data: counterProduct || { id: Number(req.params.id) } });
   } catch (error) {
+    await client.query('ROLLBACK');
     console.error('Error updating counter product:', error);
     res.status(400).json({ error: error.message || 'Failed to update counter product' });
+  } finally {
+    client.release();
   }
 });
 
@@ -178,6 +244,7 @@ router.get('/catalog/live', async (req, res) => {
     const categoryPrices = Object.fromEntries(
       Object.entries(allCategoryPrices).filter(([label]) => recipeFormatLabels.includes(label))
     );
+    const variantsByProductId = await getVariantsByProductId();
 
     const items = result.rows.map((row) => ({
       id: row.id,
@@ -191,6 +258,9 @@ router.get('/catalog/live', async (req, res) => {
       pricingMode: row.pricing_mode,
       flatPrice: row.flat_price_cents != null ? row.flat_price_cents / 100 : null,
       formatPrices: row.pricing_mode === 'format' ? categoryPrices : null,
+      variantPrices: row.pricing_mode === 'variant'
+        ? (variantsByProductId.get(row.id) || []).map((v) => ({ label: v.label, price: v.price_cents / 100 }))
+        : null,
     }));
 
     res.json({ data: { items, currentDaypart: currentDaypart() } });
