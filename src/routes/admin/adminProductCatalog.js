@@ -186,6 +186,16 @@ router.get('/', async (req, res) => {
       if (!counterProductIdsByRecipeId.has(row.recipe_id)) counterProductIdsByRecipeId.set(row.recipe_id, []);
       counterProductIdsByRecipeId.get(row.recipe_id).push(row.id);
     }
+    // A multi-recipe product has no single recipe_id to match through, so
+    // it needs a direct counter_products.product_id link instead -- set
+    // explicitly (Counter Products' admin UI, or directly) when a Hot Case
+    // row is actually this declared product.
+    const counterProductIdsByProductId = new Map();
+    const productLinks = await db.query(`SELECT id, product_id FROM counter_products WHERE product_id IS NOT NULL`);
+    for (const row of productLinks.rows) {
+      if (!counterProductIdsByProductId.has(row.product_id)) counterProductIdsByProductId.set(row.product_id, []);
+      counterProductIdsByProductId.get(row.product_id).push(row.id);
+    }
 
     const dishProducts = productsResult.rows.map((p) => {
       const components = componentsByProduct.get(p.id) || [];
@@ -198,8 +208,10 @@ router.get('/', async (req, res) => {
       // A product built from exactly one recipe can still show that
       // recipe's pre-existing order history (legacy menus/orders) plus any
       // real POS sales rung up through a matching Hot Case counter_products
-      // row -- a true multi-recipe combo has neither, since it never
-      // existed as a declared thing before.
+      // row found by recipe_id; any product (single or multi-recipe) also
+      // picks up real POS sales through a direct counter_products.product_id
+      // link. A true multi-recipe combo with no such link has neither,
+      // since it never existed as a declared thing before.
       let stats = { orderCount: 0, unitsSold: 0, revenueCents: 0 };
       if (components.length === 1) {
         const recipeId = components[0].recipe_id;
@@ -207,6 +219,9 @@ router.get('/', async (req, res) => {
         for (const counterProductId of counterProductIdsByRecipeId.get(recipeId) || []) {
           if (statsByCounterProductId.has(counterProductId)) stats = addStats(stats, statsByCounterProductId.get(counterProductId));
         }
+      }
+      for (const counterProductId of counterProductIdsByProductId.get(p.id) || []) {
+        if (statsByCounterProductId.has(counterProductId)) stats = addStats(stats, statsByCounterProductId.get(counterProductId));
       }
       return {
         type: 'dish',

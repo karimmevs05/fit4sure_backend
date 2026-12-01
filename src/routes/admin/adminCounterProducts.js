@@ -240,7 +240,7 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const client = await db.connect();
   try {
-    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants } = req.body;
+    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants, productId } = req.body;
     if (variants !== undefined) {
       const variantError = validateVariants(variants);
       if (variantError) return res.status(400).json({ error: variantError });
@@ -261,6 +261,11 @@ router.put('/:id', async (req, res) => {
     if (active !== undefined) set('active', active);
     if (productTypeId !== undefined) set('product_type_id', productTypeId);
     if (portionSizeLabel !== undefined) set('portion_size_label', portionSizeLabel);
+    // Links this Hot Case/Grab & Go row to a real declared Products-page
+    // product (see migrations/create_products_and_product_recipes.sql) --
+    // how a multi-recipe product's real POS sales get attributed back to
+    // it (see adminProductCatalog.js's statsByProductId roll-up).
+    if (productId !== undefined) set('product_id', productId);
 
     await client.query('BEGIN');
     let counterProduct;
