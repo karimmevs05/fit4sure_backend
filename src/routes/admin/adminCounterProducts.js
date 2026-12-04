@@ -135,6 +135,55 @@ router.put('/addons/:id', async (req, res) => {
   }
 });
 
+// --- Included choice groups (e.g. "Protein": Bacon/Turkey Bacon/Chicken
+// Sausage/Regular Sausage) ---
+// A required, no-charge choice a specific plate opts into (see
+// migrations/create_product_choice_groups.sql) -- distinct from add-ons
+// (optional, priced) and variants (different prices). Reusable across
+// products; a product links in via counter_products.included_choice_group_id.
+
+// GET /api/admin/counter-products/choice-groups -- every group with its options nested.
+router.get('/choice-groups', async (req, res) => {
+  try {
+    const groups = await db.query('SELECT * FROM product_choice_groups ORDER BY name');
+    const options = await db.query('SELECT * FROM product_choice_options ORDER BY group_id, sort_order');
+    const optionsByGroup = new Map();
+    for (const row of options.rows) {
+      if (!optionsByGroup.has(row.group_id)) optionsByGroup.set(row.group_id, []);
+      optionsByGroup.get(row.group_id).push({ id: row.id, label: row.label });
+    }
+    res.json({ data: groups.rows.map((g) => ({ id: g.id, name: g.name, options: optionsByGroup.get(g.id) || [] })) });
+  } catch (error) {
+    console.error('Error listing choice groups:', error);
+    res.status(500).json({ error: 'Failed to list choice groups' });
+  }
+});
+
+// POST /api/admin/counter-products/choice-groups { name, options: string[] }
+router.post('/choice-groups', async (req, res) => {
+  const client = await db.connect();
+  try {
+    const { name, options } = req.body;
+    if (!name?.trim()) return res.status(400).json({ error: 'name is required' });
+    if (!Array.isArray(options) || options.length < 2) return res.status(400).json({ error: 'At least 2 options are required' });
+
+    await client.query('BEGIN');
+    const groupResult = await client.query('INSERT INTO product_choice_groups (name) VALUES ($1) RETURNING id', [name.trim()]);
+    const groupId = groupResult.rows[0].id;
+    for (let i = 0; i < options.length; i++) {
+      await client.query('INSERT INTO product_choice_options (group_id, label, sort_order) VALUES ($1, $2, $3)', [groupId, options[i].trim(), i]);
+    }
+    await client.query('COMMIT');
+    res.status(201).json({ data: { id: groupId, name: name.trim(), options: options.map((o, i) => ({ label: o.trim(), sortOrder: i })) } });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Error creating choice group:', error);
+    res.status(400).json({ error: error.message || 'Failed to create choice group' });
+  } finally {
+    client.release();
+  }
+});
+
 // Shared by GET / and GET /catalog/live -- one query for every variant
 // row, grouped by its parent, instead of N+1 per-product lookups.
 async function getVariantsByProductId() {
@@ -240,7 +289,7 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const client = await db.connect();
   try {
-    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants, productId } = req.body;
+    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants, productId, includedChoiceGroupId } = req.body;
     if (variants !== undefined) {
       const variantError = validateVariants(variants);
       if (variantError) return res.status(400).json({ error: variantError });
@@ -266,6 +315,10 @@ router.put('/:id', async (req, res) => {
     // how a multi-recipe product's real POS sales get attributed back to
     // it (see adminProductCatalog.js's statsByProductId roll-up).
     if (productId !== undefined) set('product_id', productId);
+    // A required, no-charge choice this plate's menu listing describes
+    // (e.g. "with bacon, turkey bacon, chicken sausage or regular
+    // sausage") -- see migrations/create_product_choice_groups.sql.
+    if (includedChoiceGroupId !== undefined) set('included_choice_group_id', includedChoiceGroupId);
 
     await client.query('BEGIN');
     let counterProduct;
@@ -299,10 +352,11 @@ router.put('/:id', async (req, res) => {
 router.get('/catalog/live', async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT cp.*, r.name AS recipe_name, pt.name AS product_type_name
+      `SELECT cp.*, r.name AS recipe_name, pt.name AS product_type_name, pcg.name AS included_choice_group_name
        FROM counter_products cp
        LEFT JOIN recipes r ON r.recipe_id = cp.recipe_id
        LEFT JOIN product_types pt ON pt.id = cp.product_type_id
+       LEFT JOIN product_choice_groups pcg ON pcg.id = cp.included_choice_group_id
        WHERE cp.active = true
        ORDER BY cp.section, cp.sort_order, cp.name`
     );
@@ -318,6 +372,22 @@ router.get('/catalog/live', async (req, res) => {
     );
     const variantsByProductId = await getVariantsByProductId();
 
+    // Included choice options (e.g. Bacon/Turkey Bacon/Chicken
+    // Sausage/Regular Sausage), keyed by group -- only fetched if any item
+    // actually uses one.
+    const choiceGroupIds = [...new Set(result.rows.map((r) => r.included_choice_group_id).filter((id) => id != null))];
+    const optionsByGroupId = new Map();
+    if (choiceGroupIds.length > 0) {
+      const optionsResult = await db.query(
+        'SELECT group_id, label FROM product_choice_options WHERE group_id = ANY($1) ORDER BY group_id, sort_order',
+        [choiceGroupIds]
+      );
+      for (const row of optionsResult.rows) {
+        if (!optionsByGroupId.has(row.group_id)) optionsByGroupId.set(row.group_id, []);
+        optionsByGroupId.get(row.group_id).push(row.label);
+      }
+    }
+
     const items = result.rows.map((row) => ({
       id: row.id,
       name: row.name,
@@ -332,6 +402,9 @@ router.get('/catalog/live', async (req, res) => {
       formatPrices: row.pricing_mode === 'format' ? categoryPrices : null,
       variantPrices: row.pricing_mode === 'variant'
         ? (variantsByProductId.get(row.id) || []).map((v) => ({ label: v.label, price: v.price_cents / 100 }))
+        : null,
+      includedChoice: row.included_choice_group_id
+        ? { groupName: row.included_choice_group_name, options: optionsByGroupId.get(row.included_choice_group_id) || [] }
         : null,
     }));
 
