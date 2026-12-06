@@ -184,6 +184,61 @@ router.post('/choice-groups', async (req, res) => {
   }
 });
 
+// --- Daily counter stock ("Egg Platter: 7 left today") ---
+// Opt-in per product per day -- see migrations/create_counter_product_stock.sql.
+// A product with no row for the given date is untracked and sells without
+// limit, same as before this feature existed.
+
+// GET /api/admin/counter-products/stock?date=YYYY-MM-DD - every active
+// counter product (both sections), LEFT JOINed so untracked items show
+// quantityOnHand: null rather than being omitted.
+router.get('/stock', async (req, res) => {
+  try {
+    const date = req.query.date || new Date().toISOString().slice(0, 10);
+    const result = await db.query(
+      `SELECT cp.id, cp.name, cp.section, cp.active, s.quantity_on_hand
+       FROM counter_products cp
+       LEFT JOIN counter_product_stock s ON s.counter_product_id = cp.id AND s.stock_date = $1
+       WHERE cp.active = true
+       ORDER BY cp.section, cp.sort_order, cp.name`,
+      [date]
+    );
+    res.json({ data: result.rows.map((row) => ({
+      id: row.id, name: row.name, section: row.section,
+      quantityOnHand: row.quantity_on_hand,
+    })) });
+  } catch (error) {
+    console.error('Error listing counter product stock:', error);
+    res.status(500).json({ error: 'Failed to list counter product stock' });
+  }
+});
+
+// PUT /api/admin/counter-products/stock { counterProductId, quantityOnHand, date? } -
+// staff sets (not increments) today's count, e.g. at the start of a shift.
+router.put('/stock', async (req, res) => {
+  try {
+    const { counterProductId, quantityOnHand, date } = req.body;
+    if (!counterProductId || quantityOnHand == null) {
+      return res.status(400).json({ error: 'counterProductId and quantityOnHand are required' });
+    }
+    if (!Number.isInteger(quantityOnHand) || quantityOnHand < 0) {
+      return res.status(400).json({ error: 'quantityOnHand must be a non-negative integer' });
+    }
+    const stockDate = date || new Date().toISOString().slice(0, 10);
+    const result = await db.query(
+      `INSERT INTO counter_product_stock (counter_product_id, stock_date, quantity_on_hand, updated_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (counter_product_id, stock_date) DO UPDATE SET quantity_on_hand = EXCLUDED.quantity_on_hand, updated_at = NOW()
+       RETURNING *`,
+      [counterProductId, stockDate, quantityOnHand]
+    );
+    res.json({ data: result.rows[0] });
+  } catch (error) {
+    console.error('Error setting counter product stock:', error);
+    res.status(400).json({ error: error.message || 'Failed to set counter product stock' });
+  }
+});
+
 // Shared by GET / and GET /catalog/live -- one query for every variant
 // row, grouped by its parent, instead of N+1 per-product lookups.
 async function getVariantsByProductId() {
@@ -352,11 +407,13 @@ router.put('/:id', async (req, res) => {
 router.get('/catalog/live', async (req, res) => {
   try {
     const result = await db.query(
-      `SELECT cp.*, r.name AS recipe_name, pt.name AS product_type_name, pcg.name AS included_choice_group_name
+      `SELECT cp.*, r.name AS recipe_name, pt.name AS product_type_name, pcg.name AS included_choice_group_name,
+              s.quantity_on_hand
        FROM counter_products cp
        LEFT JOIN recipes r ON r.recipe_id = cp.recipe_id
        LEFT JOIN product_types pt ON pt.id = cp.product_type_id
        LEFT JOIN product_choice_groups pcg ON pcg.id = cp.included_choice_group_id
+       LEFT JOIN counter_product_stock s ON s.counter_product_id = cp.id AND s.stock_date = CURRENT_DATE
        WHERE cp.active = true
        ORDER BY cp.section, cp.sort_order, cp.name`
     );
@@ -406,6 +463,9 @@ router.get('/catalog/live', async (req, res) => {
       includedChoice: row.included_choice_group_id
         ? { groupName: row.included_choice_group_name, options: optionsByGroupId.get(row.included_choice_group_id) || [] }
         : null,
+      // null means untracked (sells without limit, same as before this
+      // feature existed) -- see migrations/create_counter_product_stock.sql.
+      stockOnHand: row.quantity_on_hand,
     }));
 
     // Add-ons are a flat, shared list (not per-product) offered alongside

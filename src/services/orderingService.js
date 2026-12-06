@@ -116,6 +116,16 @@ async function createPosOrders({ items, customerId, paymentMethod, stripePayment
          VALUES ($1, $2, $3, $4, $5, $6, $7, 'pos', 'paid', NOW(), $8, $9, $10, NOW(), NOW())`,
         [customerId, menuId, item.counterProductId || null, item.addonId || null, item.quantity, subtotalCents / 100, taxCents, paymentMethod, stripePaymentIntentId || null, ticketId || null]
       );
+      // Only touches today's row if one already exists (an item with no
+      // row is untracked and sells without limit) -- see
+      // migrations/create_counter_product_stock.sql.
+      if (item.counterProductId) {
+        await db.query(
+          `UPDATE counter_product_stock SET quantity_on_hand = GREATEST(0, quantity_on_hand - $1), updated_at = NOW()
+           WHERE counter_product_id = $2 AND stock_date = CURRENT_DATE`,
+          [item.quantity, item.counterProductId]
+        );
+      }
     } catch (err) {
       console.error('Failed to create order line from POS sale:', item, err);
     }
