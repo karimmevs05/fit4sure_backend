@@ -347,7 +347,7 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const client = await db.connect();
   try {
-    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants, productId, includedChoiceGroupId, plateRole } = req.body;
+    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants, productId, includedChoiceGroupId, plateRole, tagline } = req.body;
     if (plateRole !== undefined && plateRole !== null && !['protein', 'side'].includes(plateRole)) {
       return res.status(400).json({ error: 'plateRole must be "protein", "side", or null' });
     }
@@ -384,6 +384,9 @@ router.put('/:id', async (req, res) => {
     // selectable protein or side -- see
     // migrations/add_plate_role_to_counter_products.sql.
     if (plateRole !== undefined) set('plate_role', plateRole);
+    // Short, optional selling-point line shown under the price on the
+    // public /order page -- see migrations/add_tagline_to_counter_products.sql.
+    if (tagline !== undefined) set('tagline', tagline?.trim() || null);
 
     await client.query('BEGIN');
     let counterProduct;
@@ -482,6 +485,9 @@ async function getLiveCatalog() {
     // Build-your-own counter plates: 'protein' | 'side' | null. See
     // migrations/add_plate_role_to_counter_products.sql.
     plateRole: row.plate_role,
+    // Short, optional selling-point line shown under the price on the
+    // public /order page -- see migrations/add_tagline_to_counter_products.sql.
+    tagline: row.tagline,
   }));
 
   // Add-ons are a flat, shared list (not per-product) offered alongside
