@@ -45,6 +45,26 @@ async function createOrderCheckoutSession({ orderIds, amountCents, customerEmail
   return session;
 }
 
+// Real itemized Checkout for a remote counter takeout order (the flyer's
+// QR code, see publicCounterOrdering.js) -- unlike createOrderCheckoutSession
+// above (one lump amount for pre-existing order rows), this is the cart
+// itself as real Stripe line items, since no `orders` rows exist yet at
+// checkout time. metadata.source lets the webhook (payments.js) tell this
+// apart from the weekly-menu Checkout flow and create real orders from
+// cart+ticket_id, the same way Terminal's payment_intent.succeeded path
+// already does for an in-person card sale.
+async function createTakeoutCheckoutSession({ lineItems, ticketId, customerId, cartMetadata, successUrl, cancelUrl }) {
+  if (!Array.isArray(lineItems) || lineItems.length === 0) throw new Error('lineItems is required');
+  const stripe = getStripeClient();
+  return stripe.checkout.sessions.create({
+    mode: 'payment',
+    line_items: lineItems,
+    success_url: successUrl,
+    cancel_url: cancelUrl,
+    metadata: { source: 'pos_takeout', cart: cartMetadata, customer_id: String(customerId), ticket_id: String(ticketId) },
+  });
+}
+
 // --- Stripe Terminal (in-person counter payments, Stripe Reader S700) ---
 // Mirrors the Checkout discipline above: these functions only ever create
 // Stripe objects, never touch payment_status -- the webhook
@@ -109,6 +129,7 @@ async function createTerminalPaymentIntent({ amountCents, description, cartMetad
 module.exports = {
   getStripeClient,
   createOrderCheckoutSession,
+  createTakeoutCheckoutSession,
   createTerminalLocation,
   listTerminalLocations,
   registerTerminalReader,

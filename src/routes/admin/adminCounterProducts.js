@@ -414,79 +414,87 @@ router.put('/:id', async (req, res) => {
 // price (the POS still shows all five sizes), flat items carry their one
 // price. currentDaypart tells the POS which filter to default to; the POS
 // itself keeps the manual override, so every daypart's items are still sent.
+// Shared by the admin route below and the public takeout ordering page
+// (publicCounterOrdering.js) -- one real source of truth for "what's
+// sellable right now and at what price," so the two surfaces can never
+// quote different catalogs or prices.
+async function getLiveCatalog() {
+  const result = await db.query(
+    `SELECT cp.*, r.name AS recipe_name, pt.name AS product_type_name, pcg.name AS included_choice_group_name,
+            s.quantity_on_hand
+     FROM counter_products cp
+     LEFT JOIN recipes r ON r.recipe_id = cp.recipe_id
+     LEFT JOIN product_types pt ON pt.id = cp.product_type_id
+     LEFT JOIN product_choice_groups pcg ON pcg.id = cp.included_choice_group_id
+     LEFT JOIN counter_product_stock s ON s.counter_product_id = cp.id AND s.stock_date = CURRENT_DATE
+     WHERE cp.active = true
+     ORDER BY cp.section, cp.sort_order, cp.name`
+  );
+  // Only the 5 real recipe formats (Regular/Large/High Protein/Low
+  // Carb/1 Pound) belong on a Hot Case dish -- getCategoryPrices() also
+  // carries Breakfast and the two $0 add-on placeholders (Included
+  // Side/Sauce Add-On), neither of which make sense as a format pill
+  // for a recipe here. getRecipeFormatLabels() already excludes both.
+  const allCategoryPrices = await plateConfig.getCategoryPrices();
+  const recipeFormatLabels = await plateConfig.getRecipeFormatLabels();
+  const categoryPrices = Object.fromEntries(
+    Object.entries(allCategoryPrices).filter(([label]) => recipeFormatLabels.includes(label))
+  );
+  const variantsByProductId = await getVariantsByProductId();
+
+  // Included choice options (e.g. Bacon/Turkey Bacon/Chicken
+  // Sausage/Regular Sausage), keyed by group -- only fetched if any item
+  // actually uses one.
+  const choiceGroupIds = [...new Set(result.rows.map((r) => r.included_choice_group_id).filter((id) => id != null))];
+  const optionsByGroupId = new Map();
+  if (choiceGroupIds.length > 0) {
+    const optionsResult = await db.query(
+      'SELECT group_id, label FROM product_choice_options WHERE group_id = ANY($1) ORDER BY group_id, sort_order',
+      [choiceGroupIds]
+    );
+    for (const row of optionsResult.rows) {
+      if (!optionsByGroupId.has(row.group_id)) optionsByGroupId.set(row.group_id, []);
+      optionsByGroupId.get(row.group_id).push(row.label);
+    }
+  }
+
+  const items = result.rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    recipeName: row.recipe_name,
+    recipeId: row.recipe_id,
+    section: row.section,
+    productType: row.product_type_name,
+    portionSizeLabel: row.portion_size_label,
+    daypart: row.daypart,
+    pricingMode: row.pricing_mode,
+    flatPrice: row.flat_price_cents != null ? row.flat_price_cents / 100 : null,
+    formatPrices: row.pricing_mode === 'format' ? categoryPrices : null,
+    variantPrices: row.pricing_mode === 'variant'
+      ? (variantsByProductId.get(row.id) || []).map((v) => ({ label: v.label, price: v.price_cents / 100 }))
+      : null,
+    includedChoice: row.included_choice_group_id
+      ? { groupName: row.included_choice_group_name, options: optionsByGroupId.get(row.included_choice_group_id) || [] }
+      : null,
+    // null means untracked (sells without limit, same as before this
+    // feature existed) -- see migrations/create_counter_product_stock.sql.
+    stockOnHand: row.quantity_on_hand,
+    // Build-your-own counter plates: 'protein' | 'side' | null. See
+    // migrations/add_plate_role_to_counter_products.sql.
+    plateRole: row.plate_role,
+  }));
+
+  // Add-ons are a flat, shared list (not per-product) offered alongside
+  // any flat-priced Hot Case item -- see migrations/create_product_addons.sql.
+  const addonsResult = await db.query('SELECT id, name, price_cents FROM product_addons WHERE active = true ORDER BY sort_order');
+  const addons = addonsResult.rows.map((row) => ({ id: row.id, name: row.name, price: row.price_cents / 100 }));
+
+  return { items, addons, currentDaypart: currentDaypart() };
+}
+
 router.get('/catalog/live', async (req, res) => {
   try {
-    const result = await db.query(
-      `SELECT cp.*, r.name AS recipe_name, pt.name AS product_type_name, pcg.name AS included_choice_group_name,
-              s.quantity_on_hand
-       FROM counter_products cp
-       LEFT JOIN recipes r ON r.recipe_id = cp.recipe_id
-       LEFT JOIN product_types pt ON pt.id = cp.product_type_id
-       LEFT JOIN product_choice_groups pcg ON pcg.id = cp.included_choice_group_id
-       LEFT JOIN counter_product_stock s ON s.counter_product_id = cp.id AND s.stock_date = CURRENT_DATE
-       WHERE cp.active = true
-       ORDER BY cp.section, cp.sort_order, cp.name`
-    );
-    // Only the 5 real recipe formats (Regular/Large/High Protein/Low
-    // Carb/1 Pound) belong on a Hot Case dish -- getCategoryPrices() also
-    // carries Breakfast and the two $0 add-on placeholders (Included
-    // Side/Sauce Add-On), neither of which make sense as a format pill
-    // for a recipe here. getRecipeFormatLabels() already excludes both.
-    const allCategoryPrices = await plateConfig.getCategoryPrices();
-    const recipeFormatLabels = await plateConfig.getRecipeFormatLabels();
-    const categoryPrices = Object.fromEntries(
-      Object.entries(allCategoryPrices).filter(([label]) => recipeFormatLabels.includes(label))
-    );
-    const variantsByProductId = await getVariantsByProductId();
-
-    // Included choice options (e.g. Bacon/Turkey Bacon/Chicken
-    // Sausage/Regular Sausage), keyed by group -- only fetched if any item
-    // actually uses one.
-    const choiceGroupIds = [...new Set(result.rows.map((r) => r.included_choice_group_id).filter((id) => id != null))];
-    const optionsByGroupId = new Map();
-    if (choiceGroupIds.length > 0) {
-      const optionsResult = await db.query(
-        'SELECT group_id, label FROM product_choice_options WHERE group_id = ANY($1) ORDER BY group_id, sort_order',
-        [choiceGroupIds]
-      );
-      for (const row of optionsResult.rows) {
-        if (!optionsByGroupId.has(row.group_id)) optionsByGroupId.set(row.group_id, []);
-        optionsByGroupId.get(row.group_id).push(row.label);
-      }
-    }
-
-    const items = result.rows.map((row) => ({
-      id: row.id,
-      name: row.name,
-      recipeName: row.recipe_name,
-      recipeId: row.recipe_id,
-      section: row.section,
-      productType: row.product_type_name,
-      portionSizeLabel: row.portion_size_label,
-      daypart: row.daypart,
-      pricingMode: row.pricing_mode,
-      flatPrice: row.flat_price_cents != null ? row.flat_price_cents / 100 : null,
-      formatPrices: row.pricing_mode === 'format' ? categoryPrices : null,
-      variantPrices: row.pricing_mode === 'variant'
-        ? (variantsByProductId.get(row.id) || []).map((v) => ({ label: v.label, price: v.price_cents / 100 }))
-        : null,
-      includedChoice: row.included_choice_group_id
-        ? { groupName: row.included_choice_group_name, options: optionsByGroupId.get(row.included_choice_group_id) || [] }
-        : null,
-      // null means untracked (sells without limit, same as before this
-      // feature existed) -- see migrations/create_counter_product_stock.sql.
-      stockOnHand: row.quantity_on_hand,
-      // Build-your-own counter plates: 'protein' | 'side' | null. See
-      // migrations/add_plate_role_to_counter_products.sql.
-      plateRole: row.plate_role,
-    }));
-
-    // Add-ons are a flat, shared list (not per-product) offered alongside
-    // any flat-priced Hot Case item -- see migrations/create_product_addons.sql.
-    const addonsResult = await db.query('SELECT id, name, price_cents FROM product_addons WHERE active = true ORDER BY sort_order');
-    const addons = addonsResult.rows.map((row) => ({ id: row.id, name: row.name, price: row.price_cents / 100 }));
-
-    res.json({ data: { items, addons, currentDaypart: currentDaypart() } });
+    res.json({ data: await getLiveCatalog() });
   } catch (error) {
     console.error('Error fetching counter catalog:', error);
     res.status(500).json({ error: 'Failed to fetch counter catalog' });
@@ -494,3 +502,4 @@ router.get('/catalog/live', async (req, res) => {
 });
 
 module.exports = router;
+module.exports.getLiveCatalog = getLiveCatalog;

@@ -13,33 +13,35 @@ const { createPosOrders } = require('../services/orderingService')
 
 const router = express.Router()
 
-// Stripe Terminal (POS counter sales) create the PaymentIntent directly --
-// there's no `orders` row yet at charge time (see adminTerminal.js), so a
-// succeeded payment here means *create* the rows, not just update them.
-// Guarded by metadata.source so a Checkout-flow PaymentIntent succeeding
-// (which checkout.session.completed above already handles) is never
-// double-processed here.
-async function handlePosPaymentSucceeded(paymentIntent) {
+// Shared by both real "charge happened, now create the orders" paths:
+// Terminal's payment_intent.succeeded (an in-person card tap, see
+// adminTerminal.js) and takeout Checkout's checkout.session.completed (a
+// remote customer paying via the /order page, see
+// publicCounterOrdering.js). Both carry the same metadata shape
+// (source/cart/customer_id/ticket_id) for exactly this reason -- neither
+// has an `orders` row yet at charge time, so a successful payment here
+// means *create* the rows, not just update them.
+async function createPosOrdersFromMetadata(metadata, stripePaymentIntentId) {
   const existing = await pool.query(
     `SELECT id FROM orders WHERE stripe_payment_intent_id = $1 LIMIT 1`,
-    [paymentIntent.id]
+    [stripePaymentIntentId]
   )
   if (existing.rows.length > 0) return // already recorded -- Stripe retried this event
 
   let items
   try {
-    items = JSON.parse(paymentIntent.metadata.cart || '[]')
+    items = JSON.parse(metadata.cart || '[]')
   } catch (err) {
-    console.error('POS PaymentIntent succeeded with unparseable cart metadata:', paymentIntent.id, err.message)
+    console.error('POS payment succeeded with unparseable cart metadata:', stripePaymentIntentId, err.message)
     return
   }
-  const customerId = parseInt(paymentIntent.metadata.customer_id, 10)
+  const customerId = parseInt(metadata.customer_id, 10)
   if (!Number.isInteger(customerId) || items.length === 0) {
-    console.error('POS PaymentIntent succeeded with no valid customer_id/cart:', paymentIntent.id)
+    console.error('POS payment succeeded with no valid customer_id/cart:', stripePaymentIntentId)
     return
   }
 
-  const ticketId = parseInt(paymentIntent.metadata.ticket_id, 10)
+  const ticketId = parseInt(metadata.ticket_id, 10)
 
   await createPosOrders({
     items: items.map((item) => ({
@@ -47,14 +49,27 @@ async function handlePosPaymentSucceeded(paymentIntent) {
     })),
     customerId,
     paymentMethod: 'card',
-    stripePaymentIntentId: paymentIntent.id,
+    stripePaymentIntentId,
     ticketId: Number.isInteger(ticketId) ? ticketId : null,
   })
+
+  return ticketId
+}
+
+// Stripe Terminal (POS counter sales) create the PaymentIntent directly --
+// there's no `orders` row yet at charge time (see adminTerminal.js), so a
+// succeeded payment here means *create* the rows, not just update them.
+// Guarded by metadata.source so a Checkout-flow PaymentIntent succeeding
+// (which checkout.session.completed above already handles) is never
+// double-processed here.
+async function handlePosPaymentSucceeded(paymentIntent) {
+  const ticketId = await createPosOrdersFromMetadata(paymentIntent.metadata, paymentIntent.id)
 
   // Real on-reader tip, if the customer left one on the tipping screen --
   // belongs to the whole ticket, not any one order line. Stripe adds it to
   // the PaymentIntent's own amount (what actually got charged), surfaced
-  // back here as amount_details.tip.amount (cents).
+  // back here as amount_details.tip.amount (cents). Checkout (takeout
+  // orders) has no on-reader tipping, so this never applies there.
   const tipCents = paymentIntent.amount_details?.tip?.amount
   if (Number.isInteger(ticketId) && tipCents > 0) {
     await pool.query(`UPDATE pos_tickets SET tip_cents = $1 WHERE id = $2`, [tipCents, ticketId])
@@ -83,7 +98,15 @@ router.post('/webhook', async (req, res) => {
     return res.status(400).json({ error: 'Webhook signature verification failed' })
   }
 
-  if (event.type === 'checkout.session.completed') {
+  if (event.type === 'checkout.session.completed' && event.data.object.metadata?.source === 'pos_takeout') {
+    const session = event.data.object
+    try {
+      const stripePaymentIntentId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id
+      await createPosOrdersFromMetadata(session.metadata, stripePaymentIntentId)
+    } catch (err) {
+      console.error('Failed to process takeout checkout.session.completed:', err)
+    }
+  } else if (event.type === 'checkout.session.completed') {
     const session = event.data.object
     const orderIds = (session.metadata?.order_ids || '')
       .split(',')

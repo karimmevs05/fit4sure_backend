@@ -166,8 +166,8 @@ router.post('/orders', async (req, res) => {
           amountCents: Math.round(total * 100),
           customerEmail: email || undefined,
           description: `Fit4Sure order for ${cleanName}`,
-          successUrl: `${checkoutOrigin}/order/?paid=1`,
-          cancelUrl: `${checkoutOrigin}/order/?cancelled=1`,
+          successUrl: `${checkoutOrigin}/weekly-menu/?paid=1`,
+          cancelUrl: `${checkoutOrigin}/weekly-menu/?cancelled=1`,
         });
         checkoutUrl = session.url;
         await db.query(

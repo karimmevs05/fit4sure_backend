@@ -729,8 +729,8 @@ router.post('/:id/payment-link', requireAuth, requireRole('admin'), async (req, 
       amountCents: Math.round(Number(order.total_price) * 100),
       customerEmail: order.customer_email || undefined,
       description: `Fit4Sure order for ${order.customer_name || 'customer'}`,
-      successUrl: `${process.env.PUBLIC_SITE_URL}/order/?paid=1`,
-      cancelUrl: `${process.env.PUBLIC_SITE_URL}/order/?cancelled=1`,
+      successUrl: `${process.env.PUBLIC_SITE_URL}/weekly-menu/?paid=1`,
+      cancelUrl: `${process.env.PUBLIC_SITE_URL}/weekly-menu/?cancelled=1`,
     });
 
     await db.query(
