@@ -176,7 +176,7 @@ router.get('/pos-sales', requireAuth, requireRole('admin'), async (req, res) => 
     const { start, end } = monthRange(month);
 
     const result = await db.query(
-      `SELECT o.id, o.ticket_id, pt.ticket_number, pt.customer_name, pt.customer_phone,
+      `SELECT o.id, o.ticket_id, pt.ticket_number, pt.customer_name, pt.customer_phone, pt.tip_cents,
               o.created_at, o.quantity, o.total_price, o.tax_cents, o.payment_method,
               o.payment_status, m.name AS item_name, m.category AS item_category
        FROM orders o
@@ -199,6 +199,10 @@ router.get('/pos-sales', requireAuth, requireRole('admin'), async (req, res) => 
           createdAt: row.created_at,
           paymentMethod: row.payment_method,
           paymentStatus: row.payment_status,
+          // Real on-reader tip, collected via Stripe Terminal's tipping
+          // screen (see payments.js's handlePosPaymentSucceeded) -- kept
+          // separate from `total` below since it's gratuity, not revenue.
+          tipCents: row.tip_cents || 0,
           subtotal: 0,
           taxCents: 0,
           items: [],

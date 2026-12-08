@@ -50,6 +50,15 @@ async function handlePosPaymentSucceeded(paymentIntent) {
     stripePaymentIntentId: paymentIntent.id,
     ticketId: Number.isInteger(ticketId) ? ticketId : null,
   })
+
+  // Real on-reader tip, if the customer left one on the tipping screen --
+  // belongs to the whole ticket, not any one order line. Stripe adds it to
+  // the PaymentIntent's own amount (what actually got charged), surfaced
+  // back here as amount_details.tip.amount (cents).
+  const tipCents = paymentIntent.amount_details?.tip?.amount
+  if (Number.isInteger(ticketId) && tipCents > 0) {
+    await pool.query(`UPDATE pos_tickets SET tip_cents = $1 WHERE id = $2`, [tipCents, ticketId])
+  }
 }
 
 // POST /api/payments/webhook
