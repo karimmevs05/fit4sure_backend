@@ -299,7 +299,7 @@ router.get('/', async (req, res) => {
 router.post('/', async (req, res) => {
   const client = await db.connect();
   try {
-    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, productTypeId, portionSizeLabel, variants } = req.body;
+    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, productTypeId, portionSizeLabel, variants, plateRole } = req.body;
     if (!name || !section || !pricingMode) {
       return res.status(400).json({ error: 'name, section, and pricingMode are required' });
     }
@@ -316,13 +316,16 @@ router.post('/', async (req, res) => {
     if (section !== 'hot_case' && !productTypeId) {
       return res.status(400).json({ error: 'productTypeId is required for Grab & Go items' });
     }
+    if (plateRole && !['protein', 'side'].includes(plateRole)) {
+      return res.status(400).json({ error: 'plateRole must be "protein" or "side"' });
+    }
 
     await client.query('BEGIN');
     const result = await client.query(
-      `INSERT INTO counter_products (name, section, recipe_id, pricing_mode, flat_price_cents, daypart, sort_order, product_type_id, portion_size_label)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+      `INSERT INTO counter_products (name, section, recipe_id, pricing_mode, flat_price_cents, daypart, sort_order, product_type_id, portion_size_label, plate_role)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
       [name, section, recipeId || null, pricingMode, pricingMode === 'flat' ? flatPriceCents : null, daypart || 'all', sortOrder || 0,
-       section === 'hot_case' ? null : productTypeId, portionSizeLabel || null]
+       section === 'hot_case' ? null : productTypeId, portionSizeLabel || null, plateRole || null]
     );
     const counterProduct = result.rows[0];
     if (pricingMode === 'variant') await replaceVariants(client, counterProduct.id, variants);
@@ -344,7 +347,10 @@ router.post('/', async (req, res) => {
 router.put('/:id', async (req, res) => {
   const client = await db.connect();
   try {
-    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants, productId, includedChoiceGroupId } = req.body;
+    const { name, section, recipeId, pricingMode, flatPriceCents, daypart, sortOrder, active, productTypeId, portionSizeLabel, variants, productId, includedChoiceGroupId, plateRole } = req.body;
+    if (plateRole !== undefined && plateRole !== null && !['protein', 'side'].includes(plateRole)) {
+      return res.status(400).json({ error: 'plateRole must be "protein", "side", or null' });
+    }
     if (variants !== undefined) {
       const variantError = validateVariants(variants);
       if (variantError) return res.status(400).json({ error: variantError });
@@ -374,6 +380,10 @@ router.put('/:id', async (req, res) => {
     // (e.g. "with bacon, turkey bacon, chicken sausage or regular
     // sausage") -- see migrations/create_product_choice_groups.sql.
     if (includedChoiceGroupId !== undefined) set('included_choice_group_id', includedChoiceGroupId);
+    // Build-your-own counter plates: marks this flat-priced row as a
+    // selectable protein or side -- see
+    // migrations/add_plate_role_to_counter_products.sql.
+    if (plateRole !== undefined) set('plate_role', plateRole);
 
     await client.query('BEGIN');
     let counterProduct;
@@ -466,6 +476,9 @@ router.get('/catalog/live', async (req, res) => {
       // null means untracked (sells without limit, same as before this
       // feature existed) -- see migrations/create_counter_product_stock.sql.
       stockOnHand: row.quantity_on_hand,
+      // Build-your-own counter plates: 'protein' | 'side' | null. See
+      // migrations/add_plate_role_to_counter_products.sql.
+      plateRole: row.plate_role,
     }));
 
     // Add-ons are a flat, shared list (not per-product) offered alongside
