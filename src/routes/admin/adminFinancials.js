@@ -158,6 +158,97 @@ router.get('/transactions', requireAuth, requireRole('admin'), async (req, res) 
   }
 });
 
+// GET /api/admin/financials/pos-sales?month=2026-08 - every counter POS sale
+// this month, grouped by ticket (one real sale), fully itemized. The plain
+// /transactions endpoint groups by client, which breaks down for POS: every
+// walk-in sale shares the same generic "Walk-in / Counter Sale" customer_id,
+// and that endpoint has no item-level detail at all (no dish/add-on name,
+// just a bare total). Each POS sale is actually several `orders` rows (one
+// per cart line -- base item, each add-on its own line, see
+// createPosOrders), so this groups them back into one real transaction per
+// ticket. menus.name is used for the item label rather than
+// counter_products/product_addons directly -- it's exactly the string the
+// register sent (e.g. "Egg Platter (Bacon)", with an included-choice
+// selection baked in), where the catalog tables alone wouldn't carry that.
+router.get('/pos-sales', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const month = req.query.month || new Date().toISOString().slice(0, 7);
+    const { start, end } = monthRange(month);
+
+    const result = await db.query(
+      `SELECT o.id, o.ticket_id, pt.ticket_number, pt.customer_name, pt.customer_phone,
+              o.created_at, o.quantity, o.total_price, o.tax_cents, o.payment_method,
+              o.payment_status, m.name AS item_name, m.category AS item_category
+       FROM orders o
+       LEFT JOIN pos_tickets pt ON pt.id = o.ticket_id
+       LEFT JOIN menus m ON m.id = o.menu_id
+       WHERE o.source = 'pos' AND o.created_at >= $1 AND o.created_at < $2
+       ORDER BY o.created_at DESC, o.id ASC`,
+      [start, end]
+    );
+
+    const ticketMap = new Map();
+    for (const row of result.rows) {
+      const key = row.ticket_id ?? `no-ticket-${row.id}`;
+      if (!ticketMap.has(key)) {
+        ticketMap.set(key, {
+          ticketId: row.ticket_id,
+          ticketNumber: row.ticket_number,
+          customerName: row.customer_name,
+          customerPhone: row.customer_phone,
+          createdAt: row.created_at,
+          paymentMethod: row.payment_method,
+          paymentStatus: row.payment_status,
+          subtotal: 0,
+          taxCents: 0,
+          items: [],
+        });
+      }
+      const ticket = ticketMap.get(key);
+      ticket.subtotal += parseFloat(row.total_price) || 0;
+      ticket.taxCents += row.tax_cents || 0;
+      ticket.items.push({
+        name: row.item_name || 'Unknown item',
+        category: row.item_category,
+        quantity: row.quantity,
+        price: parseFloat(row.total_price) || 0,
+      });
+      // The whole sale's created_at/payment fields should reflect its
+      // earliest line (the base item), not whichever line the map happened
+      // to see first -- rows arrive newest-first from the query above.
+      if (new Date(row.created_at) < new Date(ticket.createdAt)) ticket.createdAt = row.created_at;
+    }
+
+    const sales = Array.from(ticketMap.values())
+      .map((t) => ({ ...t, total: t.subtotal + t.taxCents / 100 }))
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+
+    const byMethod = new Map();
+    for (const t of sales) {
+      const key = t.paymentMethod || 'unspecified';
+      if (!byMethod.has(key)) byMethod.set(key, { method: key, count: 0, total: 0 });
+      const m = byMethod.get(key);
+      m.count += 1;
+      m.total += t.total;
+    }
+
+    res.json({
+      data: {
+        month,
+        sales,
+        summary: {
+          salesCount: sales.length,
+          total: sales.reduce((s, t) => s + t.total, 0),
+          byMethod: Array.from(byMethod.values()),
+        },
+      },
+    });
+  } catch (error) {
+    console.error('Error fetching POS sales:', error);
+    res.status(500).json({ error: 'Failed to fetch POS sales' });
+  }
+});
+
 // GET /api/admin/financials/pending-balances - orders staff haven't marked
 // paid yet. Real payment_status data, not fabricated processor failures.
 router.get('/pending-balances', requireAuth, requireRole('admin'), async (req, res) => {
